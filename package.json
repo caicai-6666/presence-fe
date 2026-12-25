@@ -1,0 +1,31 @@
+{
+  "name": "@artisan/presence-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight browser audio worklet and WebSocket client SDK for Presence voice sessions.",
+  "main": "./presence-client.js",
+  "types": "./presence-client.d.ts",
+  "exports": {
+    ".": {
+      "types": "./presence-client.d.ts",
+      "import": "./presence-client.js",
+      "default": "./presence-client.js"
+    },
+    "./worklet": {
+      "types": "./presence-sound.worklet.d.ts",
+      "import": "./presence-sound.worklet.js",
+      "default": "./presence-sound.worklet.js"
+    }
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "files": [
+    "presence-client.js",
+    "presence-client.d.ts",
+    "presence-sound.worklet.js",
+    "presence-sound.worklet.d.ts",
+    "README.md"
+  ]
+}

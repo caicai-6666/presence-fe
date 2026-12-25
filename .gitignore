@@ -1,0 +1,36 @@
+# 默认忽略，只跟踪发布本前端 SDK 所需的源码、类型声明、包清单、文档及目录占位。
+*
+
+!/.gitignore
+!/AGENTS.md
+!/README.md
+!/package.json
+
+# SDK 源码与 TypeScript 类型声明。
+!/presence-client.js
+!/presence-client.d.ts
+!/presence-sound.worklet.js
+!/presence-sound.worklet.d.ts
+
+# 正式文档。
+!/description/
+!/description/**/
+!/description/**/*.md
+
+# 测试脚本留在本机，仅提交目录占位。
+!/tests/
+!/tests/.gitkeep
+
+# 放行目录内也排除本地配置、依赖产物和编辑器文件。
+.env
+.env.*
+node_modules/
+*.tgz
+dist/
+.idea/
+.vscode/
+.DS_Store
+*.log
+*.tmp
+*.swp
+*~
