@@ -321,6 +321,9 @@ export function createPresenceClient({
   let tries = 0;
   let reconnectTimer = 0;
   let graceTimer = 0;
+  let stopDeadline = null; // Immutable monotonic deadline (ms) for offline stop() closeout.
+  let stopDeadlineTimer = 0;
+  let givingUp = false;
   let raf = 0;
   let pulseTimer = 0;
   let lastTimer = 0;
@@ -348,6 +351,7 @@ export function createPresenceClient({
   });
 
   const send = (x) => {
+    if (done || stopExpired()) return;
     if (joined && ws?.readyState === 1) ws.send(JSON.stringify(x));
   };
 
@@ -364,6 +368,7 @@ export function createPresenceClient({
   }
 
   function pump() {
+    if (done || stopExpired()) return;
     while (joined && ws?.readyState === 1 && sent < row.length && (ws.bufferedAmount ?? 0) < FULL) {
       const { sound, ...rest } = row[sent++];
       if (!sound) {
@@ -545,8 +550,30 @@ export function createPresenceClient({
 
   // ---------- WebSocket transport & reconnect ----------
   const graceMs = () => (greeted ? tryFor : FIRST);
-  const graceExceeded = () => brokenAt !== null && nowMs() - brokenAt >= graceMs();
-  const graceRemaining = () => (brokenAt === null ? graceMs() : Math.max(0, graceMs() - (nowMs() - brokenAt)));
+  const stopExpired = () => stopDeadline !== null && nowMs() >= stopDeadline;
+  const graceExceeded = () => stopExpired() || (brokenAt !== null && nowMs() - brokenAt >= graceMs());
+  const graceRemaining = () => {
+    const byGrace = brokenAt === null ? graceMs() : Math.max(0, graceMs() - (nowMs() - brokenAt));
+    if (stopDeadline === null) return byGrace;
+    return Math.max(0, Math.min(byGrace, stopDeadline - nowMs()));
+  };
+
+  function armStopDeadlineTimer() {
+    clearTimeout(stopDeadlineTimer);
+    stopDeadlineTimer = 0;
+    if (done || stopDeadline === null) return;
+    const remaining = stopDeadline - nowMs();
+    if (remaining <= 0) {
+      giveUp();
+      return;
+    }
+    stopDeadlineTimer = setTimeout(() => {
+      stopDeadlineTimer = 0;
+      if (done || stopDeadline === null) return;
+      if (stopExpired()) giveUp();
+      else armStopDeadlineTimer();
+    }, Math.max(1, Math.ceil(remaining) + 1));
+  }
 
   function armGraceTimer() {
     clearTimeout(graceTimer);
@@ -566,7 +593,7 @@ export function createPresenceClient({
   }
 
   function openSocket(resolvedProtocols, seq) {
-    if (done || seq !== connectSeq || (over && !leaving())) return;
+    if (done || ws || seq !== connectSeq || (over && !leaving())) return;
     if (graceExceeded()) {
       giveUp();
       return;
@@ -586,18 +613,27 @@ export function createPresenceClient({
     answers = true;
     mine.binaryType = "arraybuffer";
     mine.onmessage = (e) => {
-      if (ws !== mine) return;
+      if (ws !== mine || done) return;
+      if (stopExpired()) {
+        giveUp();
+        return;
+      }
       heardFrom = nowMs();
       if (typeof e.data === "string") told(JSON.parse(e.data));
       else play(e.data);
     };
     mine.onclose = () => {
-      if (ws === mine) broken();
+      if (ws !== mine || done) return;
+      if (stopExpired()) {
+        giveUp();
+        return;
+      }
+      broken();
     };
   }
 
   function connect() {
-    if (done || (over && !leaving())) return;
+    if (done || ws || (over && !leaving())) return;
     if (graceExceeded()) {
       giveUp();
       return;
@@ -684,13 +720,20 @@ export function createPresenceClient({
   function watch() {
     if (done) return;
     pulseTimer = setTimeout(watch, 200);
+    if (stopExpired()) {
+      giveUp();
+      return;
+    }
     pump();
     if (!ws && (!over || leaving()) && graceExceeded()) {
       giveUp();
       return;
     }
     if (!ws || !answers || nowMs() - heardFrom <= DEAD) return;
-    ws.close();
+    // Clear active reference before close() so a synchronous onclose cannot re-enter broken().
+    const stale = ws;
+    ws = null;
+    stale.close();
     broken();
   }
 
@@ -709,14 +752,19 @@ export function createPresenceClient({
     graceTimer = 0;
     if (done) return;
     if (over && !leaving()) return finish();
+    const seqBefore = connectSeq;
     if (brokenAt === null) {
       brokenAt = nowMs();
       tries = 0;
       if (!over) {
         hush(newest + 1);
+        if (done || ws || connectSeq !== seqBefore || over) return;
         if (ticket) onNotice?.("lost");
+        if (done || ws || connectSeq !== seqBefore || over) return;
       }
     }
+    if (done || ws || connectSeq !== seqBefore) return;
+    if (over && !leaving()) return finish();
     if (begun && !ticket) return over ? finish() : giveUp();
     if (graceExceeded()) return giveUp();
     clearTimeout(reconnectTimer);
@@ -725,7 +773,13 @@ export function createPresenceClient({
   }
 
   function giveUp() {
-    if (done) return;
+    if (done || givingUp) return;
+    givingUp = true;
+    connectSeq++;
+    clearTimeout(reconnectTimer);
+    clearTimeout(graceTimer);
+    clearTimeout(stopDeadlineTimer);
+    reconnectTimer = graceTimer = stopDeadlineTimer = 0;
     if (owed || unsaid() || leaving()) alerts.say("last_words");
     if (!over) alerts.say("lost");
     finish();
@@ -814,6 +868,8 @@ export function createPresenceClient({
     reconnectTimer = 0;
     clearTimeout(graceTimer);
     graceTimer = 0;
+    clearTimeout(stopDeadlineTimer);
+    stopDeadlineTimer = 0;
     if (why === "gone" && (owed || unsaid() || leaving())) alerts.say("last_words");
     ended = true;
     send({ type: "known" });
@@ -856,10 +912,10 @@ export function createPresenceClient({
     if (done) return;
     done = true;
     connectSeq++;
-    for (const id of [reconnectTimer, graceTimer, pulseTimer, lastTimer, reportTimer, readTimer, unheardTimer]) {
+    for (const id of [reconnectTimer, graceTimer, stopDeadlineTimer, pulseTimer, lastTimer, reportTimer, readTimer, unheardTimer]) {
       clearTimeout(id);
     }
-    reconnectTimer = graceTimer = 0;
+    reconnectTimer = graceTimer = stopDeadlineTimer = 0;
     for (const id of turnedTimers) clearTimeout(id);
     turnedTimers.clear();
     alerts.clearTimers();
@@ -872,7 +928,9 @@ export function createPresenceClient({
     row = [];
     sounds = 0;
     alerts.gone("sending");
-    ws?.close();
+    const sock = ws;
+    ws = null;
+    sock?.close();
   }
 
   return {
@@ -896,7 +954,7 @@ export function createPresenceClient({
       levels();
     },
     stop() {
-      if (over) return;
+      if (over || done || givingUp) return;
       over = true;
       // Option A: invalidate any in-flight protocol fetch started before stop().
       connectSeq++;
@@ -911,11 +969,15 @@ export function createPresenceClient({
       if (!ws && !ticket) return finish();
       if (!ws) {
         if (graceExceeded()) return giveUp();
-        lastTimer = setTimeout(() => {
-          if (done) return;
-          alerts.say("sending");
-          lastTimer = setTimeout(giveUp, graceRemaining());
-        }, 1500);
+        stopDeadline = brokenAt !== null ? brokenAt + graceMs() : nowMs() + graceMs();
+        armStopDeadlineTimer();
+        if (stopDeadline - nowMs() > 1500) {
+          lastTimer = setTimeout(() => {
+            if (done) return;
+            if (stopExpired()) return giveUp();
+            alerts.say("sending");
+          }, 1500);
+        }
         connect();
         return;
       }
