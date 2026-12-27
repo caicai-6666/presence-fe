@@ -53,6 +53,7 @@ const client = createPresenceClient({
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `wsUrl` | `string` | 是 | 宿主后端 WebSocket 地址；缺失时抛出 `TypeError` |
+| `protocols` | `PresenceWebSocketProtocols` | 否 | 可选 WebSocket 子协议（`Sec-WebSocket-Protocol`），支持非空字符串、非空字符串数组，或同步/异步工厂函数 |
 | `workletUrl` | `string \| URL` | 否 | `presence-sound.worklet.js` 访问地址，默认相对模块路径解析 |
 | `appName` | `string` | 否 | 用于提示文案中的宿主应用名称 |
 | `language` | `"zh" \| "en"` | 否 | 初始提示语言；未传时自动依据 `document`/`navigator` 推断 |
@@ -66,6 +67,34 @@ const client = createPresenceClient({
 | `onEnded` | `(why) => void` | 否 | 会话结束回调及结束原因 |
 
 > **兜底提示：** 若未传入 `onWarning` 且存在浏览器 `document.body`，SDK 会渲染一个极简内置 DOM 提示条；传入 `onWarning` 时完全交由宿主 UI 渲染。
+
+### WebSocket 子协议与异步重连票据（`protocols`）
+
+宿主可将短时票据或协议版本通过 `protocols` 经 `Sec-WebSocket-Protocol` 传入，避免把凭据放进 `wsUrl` 查询参数：
+
+```javascript
+// 方式一：静态字符串或字符串数组（SDK 会做拷贝隔离）
+const staticClient = createPresenceClient({
+  wsUrl: "wss://your-host.example/ws/voice",
+  protocols: ["voice.v1"],
+});
+
+// 方式二：同步 / 异步票据工厂（首次连接与每次自动重连均重新调用）
+const ticketClient = createPresenceClient({
+  wsUrl: "wss://your-host.example/ws/voice",
+  protocols: async () => {
+    const res = await fetch("/api/voice/ticket", { method: "POST", credentials: "same-origin" });
+    if (!res.ok) throw new Error("ticket request failed");
+    const { ticket } = await res.json();
+    return ["voice.v1", `ticket.${ticket}`];
+  },
+});
+```
+
+- **向后兼容**：未传入 `protocols` 时仍以单参数调用 `new WebSocket(wsUrl)`。
+- **输入校验与拷贝**：静态字符串须非空（去除空白后长度大于 0），静态数组须非空且每项为非空字符串；非法静态值在创建客户端时立即抛出脱敏 `TypeError`，合法数组在构造与每次建连时拷贝传递。
+- **连接代际防竞态**：异步工厂解析期间若已调用 `stop()` 或发起新一轮连接，SDK 会通过内部代际号丢弃过期结果，不会创建孤儿 `WebSocket`。
+- **异常脱敏与隐私边界**：工厂抛错、reject 或返回非法值时不会产生未捕获 Promise Rejection，统一走既有重试/放弃状态机；SDK 严禁将 `protocols` 或票据写入 `console`、`localStorage` 或警告文案。
 
 ---
 

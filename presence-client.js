@@ -52,6 +52,32 @@ function warningText(kind, isZh, appName) {
 const nowMs = () => globalThis.performance?.now?.() ?? Date.now();
 const isVisible = () => (globalThis.document?.visibilityState ?? "visible") === "visible";
 
+const INVALID_PROTOCOLS_MESSAGE = "WebSocket protocols must be a non-empty string or a non-empty array of non-empty strings";
+
+function normalizeProtocols(value) {
+  if (typeof value === "string") {
+    if (value.trim().length === 0) {
+      throw new TypeError(INVALID_PROTOCOLS_MESSAGE);
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) {
+      throw new TypeError(INVALID_PROTOCOLS_MESSAGE);
+    }
+    const copy = new Array(value.length);
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
+      if (typeof item !== "string" || item.trim().length === 0) {
+        throw new TypeError(INVALID_PROTOCOLS_MESSAGE);
+      }
+      copy[i] = item;
+    }
+    return copy;
+  }
+  throw new TypeError(INVALID_PROTOCOLS_MESSAGE);
+}
+
 /** Tracks open warnings. Uses `onWarning` callback when supplied, or a minimal DOM banner otherwise. */
 function createAlerts({ getZh, getAppName, onWarning }) {
   const open = new Map(); // kind -> { kind, number, since, done, row, timer }
@@ -223,6 +249,7 @@ function createAlerts({ getZh, getAppName, onWarning }) {
  *
  * @param {object} options
  * @param {string} options.wsUrl - Same-origin WebSocket URL owned by the host application.
+ * @param {string|readonly string[]|(() => string|readonly string[]|Promise<string|readonly string[]>)} [options.protocols] - Optional WebSocket subprotocol(s) or sync/async factory invoked on each connect/reconnect.
  * @param {string|URL} [options.workletUrl] - URL for `presence-sound.worklet.js`.
  * @param {string} [options.appName] - Host application display name used in user-facing warnings.
  * @param {"zh"|"en"} [options.language] - Initial UI language hint.
@@ -237,6 +264,7 @@ function createAlerts({ getZh, getAppName, onWarning }) {
  */
 export function createPresenceClient({
   wsUrl,
+  protocols,
   workletUrl = new URL("./presence-sound.worklet.js", import.meta.url),
   appName = "",
   language,
@@ -253,7 +281,18 @@ export function createPresenceClient({
     throw new TypeError("createPresenceClient requires a wsUrl");
   }
 
+  let staticProtocols;
+  let protocolFactory = null;
+  if (protocols !== undefined) {
+    if (typeof protocols === "function") {
+      protocolFactory = protocols;
+    } else {
+      staticProtocols = normalizeProtocols(protocols);
+    }
+  }
+
   let ws = null;
+  let connectSeq = 0;
   let ctx = null;
   let stream = null;
   let ear = null;
@@ -504,8 +543,15 @@ export function createPresenceClient({
   }
 
   // ---------- WebSocket transport & reconnect ----------
-  function connect() {
-    const mine = new WebSocket(wsUrl);
+  function openSocket(resolvedProtocols, seq) {
+    if (done || seq !== connectSeq || (over && !leaving())) return;
+    let mine;
+    try {
+      mine = resolvedProtocols === undefined ? new WebSocket(wsUrl) : new WebSocket(wsUrl, resolvedProtocols);
+    } catch {
+      broken();
+      return;
+    }
     ws = mine;
     sent = 0;
     heardFrom = nowMs();
@@ -520,6 +566,60 @@ export function createPresenceClient({
     mine.onclose = () => {
       if (ws === mine) broken();
     };
+  }
+
+  function connect() {
+    if (done || (over && !leaving())) return;
+    clearTimeout(reconnectTimer);
+    reconnectTimer = 0;
+    // Generation token prevents late async protocol resolutions from opening orphan sockets.
+    const seq = ++connectSeq;
+
+    if (!protocolFactory) {
+      const resolved = Array.isArray(staticProtocols) ? staticProtocols.slice() : staticProtocols;
+      openSocket(resolved, seq);
+      return;
+    }
+
+    let raw;
+    let thenable = false;
+    try {
+      raw = protocolFactory();
+      thenable = raw !== null && (typeof raw === "object" || typeof raw === "function") && typeof raw.then === "function";
+    } catch {
+      if (!done && seq === connectSeq && (!over || leaving())) broken();
+      return;
+    }
+
+    if (thenable) {
+      Promise.resolve(raw).then(
+        (resolvedRaw) => {
+          if (done || seq !== connectSeq || (over && !leaving())) return;
+          let resolved;
+          try {
+            resolved = normalizeProtocols(resolvedRaw);
+          } catch {
+            broken();
+            return;
+          }
+          openSocket(resolved, seq);
+        },
+        () => {
+          if (done || seq !== connectSeq || (over && !leaving())) return;
+          broken();
+        },
+      );
+      return;
+    }
+
+    let resolved;
+    try {
+      resolved = normalizeProtocols(raw);
+    } catch {
+      if (!done && seq === connectSeq && (!over || leaving())) broken();
+      return;
+    }
+    openSocket(resolved, seq);
   }
 
   function watch() {
@@ -683,6 +783,7 @@ export function createPresenceClient({
   function finish() {
     if (done) return;
     done = true;
+    connectSeq++;
     for (const id of [reconnectTimer, pulseTimer, lastTimer, reportTimer, readTimer, unheardTimer]) {
       clearTimeout(id);
     }

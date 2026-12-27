@@ -79,9 +79,20 @@ export type PresenceEndReason =
   | "lost"
   | (string & {});
 
+export type PresenceWebSocketProtocols =
+  | string
+  | readonly string[]
+  | (() => string | readonly string[] | Promise<string | readonly string[]>);
+
 export interface PresenceClientOptions {
   /** Same-origin or host-controlled WebSocket URL owned by the host application. */
   wsUrl: string;
+  /**
+   * Optional WebSocket subprotocol(s) passed to `new WebSocket(wsUrl, protocols)`.
+   * Accepts a non-empty string, a non-empty array of non-empty strings, or a sync/async
+   * factory invoked before the initial connection and every automatic reconnect.
+   */
+  protocols?: PresenceWebSocketProtocols;
   /** URL pointing to `presence-sound.worklet.js`. Defaults to resolving relative to this module. */
   workletUrl?: string | URL;
   /** Host application display name used in user-facing warning text. */

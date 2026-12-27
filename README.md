@@ -3,7 +3,7 @@
 Lightweight, zero-dependency, framework-agnostic browser SDK (`AudioWorklet` + WebSocket client) paired with the Python backend engine `presence` (located in the companion repository `presence-be`).
 
 - **AudioWorklet DSP (`presence-sound.worklet.js`)**: `presence-ear` resamples microphone input to 16 kHz / 20 ms s16le PCM; `presence-mouth` resamples 24 kHz s16le PCM output with 5 ms click-free stop fades.
-- **Reliable WebSocket Client (`presence-client.js`)**: Unified monotonic sequence numbers across audio frames and controls, 10 s offline mic buffer (500 frames) with `gap` markers, 20 s `ticket` auto-reconnect, exact `played` / `stopped` / `turned` / `placed` receipts, and silent-sentence `read` fallback.
+- **Reliable WebSocket Client (`presence-client.js`)**: Unified monotonic sequence numbers across audio frames and controls, optional `protocols` subprotocol/ticket factory for initial and reconnecting handshakes, 10 s offline mic buffer (500 frames) with `gap` markers, 20 s `ticket` auto-reconnect, exact `played` / `stopped` / `turned` / `placed` receipts, and silent-sentence `read` fallback.
 - **TypeScript declarations included**: Ships `presence-client.d.ts` and `presence-sound.worklet.d.ts` with no build step required.
 - **Zero host coupling**: No app branding, auth redirects, or runtime dependencies.
 
@@ -41,6 +41,13 @@ import workletUrl from "@artisan/presence-web/worklet?url";
 
 const client = createPresenceClient({
   wsUrl: "wss://your-host.example/ws/voice",
+  // Optional: static string/array, or sync/async factory invoked on every connect & reconnect.
+  // Keeps short-lived tickets out of the URL query string; never logged or persisted by the SDK.
+  protocols: async () => {
+    const res = await fetch("/api/voice/ticket", { method: "POST", credentials: "same-origin" });
+    const { ticket } = await res.json();
+    return ["voice.v1", `ticket.${ticket}`];
+  },
   workletUrl,
   appName: "My Assistant",
   language: "zh",
