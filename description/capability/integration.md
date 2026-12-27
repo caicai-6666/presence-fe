@@ -93,8 +93,9 @@ const ticketClient = createPresenceClient({
 
 - **向后兼容**：未传入 `protocols` 时仍以单参数调用 `new WebSocket(wsUrl)`。
 - **输入校验与拷贝**：静态字符串须非空（去除空白后长度大于 0），静态数组须非空且每项为非空字符串；非法静态值在创建客户端时立即抛出脱敏 `TypeError`，合法数组在构造与每次建连时拷贝传递。
-- **连接代际防竞态**：异步工厂解析期间若已调用 `stop()` 或发起新一轮连接，SDK 会通过内部代际号丢弃过期结果，不会创建孤儿 `WebSocket`。
-- **异常脱敏与隐私边界**：工厂抛错、reject 或返回非法值时不会产生未捕获 Promise Rejection，统一走既有重试/放弃状态机；SDK 严禁将 `protocols` 或票据写入 `console`、`localStorage` 或警告文案。
+- **宽限期计时与超时放弃**：等待异步 `protocols()` 工厂的耗时计入重连宽限期 `reconnect_grace_ms`（首次连接计入 `4000ms` 首连窗口）。超时后立即执行放弃收尾（释放麦克风、延时关闭 `AudioContext`、清理定时器、回调 `onEnded` 并置 `busy = false`），后续迟到的 resolve / reject 均被丢弃且不会再建连或重试。
+- **连接代际与 `stop()` 离线收尾策略**：调用 `stop()` 时会立即递增内部代际号，废弃停止前所有未决的 `protocols()` Promise（无论后续 resolve 或 reject 均直接丢弃，不复用旧票据建连也不触发额外重试）。若会话尚未开始（`!begun`）或无会话票据（`!ws && !ticket`），立即结束；若会话已开始、持票据且当前断线并仍在剩余宽限期内，会另起一次新代际的受控收尾连接重新调用 `protocols()` 取新票据补发 `again` 与 `stop`（受剩余宽限期与收尾超时双重约束）；若已超宽限期或收尾超时则直接放弃，不再新建连接。
+- **异常脱敏与隐私边界**：工厂抛错、reject 或返回非法值时不会产生未捕获 Promise Rejection，在剩余宽限期内按退避进入既有重试/放弃状态机；SDK 严禁将 `protocols` 或票据写入 `console`、`localStorage` 或警告文案。
 
 ---
 
@@ -104,7 +105,7 @@ const ticketClient = createPresenceClient({
 | --- | --- |
 | `busy`（只读） | 会话与底层连接/定时器尚未完全销毁时为 `true` |
 | `start()` | 初始化 `AudioContext`、加载 Worklet 并建立 WebSocket 连接 |
-| `stop()` | 停止采播音，向后端发送 `stop` 并等待未发送数据完成确认 |
+| `stop()` | 幂等停止采播音并废弃未决旧取票；若已开始且持票据离线并仍在宽限期内，则另起新代际受控收尾连接重新取票补发 `again` 与 `stop`，否则立即结束或放弃 |
 | `mute(on)` | 静音或恢复麦克风上行（静音同时清空采音门控缓冲） |
 | `hold(on)` | 静音状态下的按键说话（Push-to-Talk）临时开麦 |
 | `pace(name)` | 设置播报语速偏好（`"slow"` / `"normal"` / `"fast"`） |

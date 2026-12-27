@@ -41,7 +41,8 @@ import workletUrl from "@artisan/presence-web/worklet?url";
 
 const client = createPresenceClient({
   wsUrl: "wss://your-host.example/ws/voice",
-  // Optional: static string/array, or sync/async factory invoked on every connect & reconnect.
+  // Optional: static string/array, or sync/async factory invoked on connect, reconnect,
+  // and bounded offline stop() closeout (counted against the reconnect grace window).
   // Keeps short-lived tickets out of the URL query string; never logged or persisted by the SDK.
   protocols: async () => {
     const res = await fetch("/api/voice/ticket", { method: "POST", credentials: "same-origin" });

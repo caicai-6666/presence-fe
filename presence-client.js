@@ -317,9 +317,10 @@ export function createPresenceClient({
     ? language === "zh"
     : /^zh/i.test(globalThis.document?.documentElement?.lang || globalThis.navigator?.language || "");
   let heardFrom = 0;
-  let brokenAt = 0;
+  let brokenAt = null;
   let tries = 0;
   let reconnectTimer = 0;
+  let graceTimer = 0;
   let raf = 0;
   let pulseTimer = 0;
   let lastTimer = 0;
@@ -543,8 +544,35 @@ export function createPresenceClient({
   }
 
   // ---------- WebSocket transport & reconnect ----------
+  const graceMs = () => (greeted ? tryFor : FIRST);
+  const graceExceeded = () => brokenAt !== null && nowMs() - brokenAt >= graceMs();
+  const graceRemaining = () => (brokenAt === null ? graceMs() : Math.max(0, graceMs() - (nowMs() - brokenAt)));
+
+  function armGraceTimer() {
+    clearTimeout(graceTimer);
+    graceTimer = 0;
+    if (done || ws || brokenAt === null || (over && !leaving())) return;
+    const remaining = graceRemaining();
+    if (remaining <= 0) {
+      giveUp();
+      return;
+    }
+    graceTimer = setTimeout(() => {
+      graceTimer = 0;
+      if (done || ws || brokenAt === null || (over && !leaving())) return;
+      if (graceExceeded()) giveUp();
+      else armGraceTimer();
+    }, Math.max(1, Math.ceil(remaining) + 1));
+  }
+
   function openSocket(resolvedProtocols, seq) {
     if (done || seq !== connectSeq || (over && !leaving())) return;
+    if (graceExceeded()) {
+      giveUp();
+      return;
+    }
+    clearTimeout(graceTimer);
+    graceTimer = 0;
     let mine;
     try {
       mine = resolvedProtocols === undefined ? new WebSocket(wsUrl) : new WebSocket(wsUrl, resolvedProtocols);
@@ -570,6 +598,10 @@ export function createPresenceClient({
 
   function connect() {
     if (done || (over && !leaving())) return;
+    if (graceExceeded()) {
+      giveUp();
+      return;
+    }
     clearTimeout(reconnectTimer);
     reconnectTimer = 0;
     // Generation token prevents late async protocol resolutions from opening orphan sockets.
@@ -587,14 +619,32 @@ export function createPresenceClient({
       raw = protocolFactory();
       thenable = raw !== null && (typeof raw === "object" || typeof raw === "function") && typeof raw.then === "function";
     } catch {
-      if (!done && seq === connectSeq && (!over || leaving())) broken();
+      if (done || seq !== connectSeq || (over && !leaving())) return;
+      if (graceExceeded()) giveUp();
+      else broken();
       return;
     }
 
     if (thenable) {
+      if (!done && seq === connectSeq && (!over || leaving())) {
+        if (brokenAt === null) brokenAt = nowMs();
+        if (graceExceeded()) {
+          Promise.resolve(raw).then(
+            () => {},
+            () => {},
+          );
+          giveUp();
+          return;
+        }
+        armGraceTimer();
+      }
       Promise.resolve(raw).then(
         (resolvedRaw) => {
           if (done || seq !== connectSeq || (over && !leaving())) return;
+          if (graceExceeded()) {
+            giveUp();
+            return;
+          }
           let resolved;
           try {
             resolved = normalizeProtocols(resolvedRaw);
@@ -606,17 +656,26 @@ export function createPresenceClient({
         },
         () => {
           if (done || seq !== connectSeq || (over && !leaving())) return;
+          if (graceExceeded()) {
+            giveUp();
+            return;
+          }
           broken();
         },
       );
       return;
     }
 
+    if (done || seq !== connectSeq || (over && !leaving())) return;
+    if (graceExceeded()) {
+      giveUp();
+      return;
+    }
     let resolved;
     try {
       resolved = normalizeProtocols(raw);
     } catch {
-      if (!done && seq === connectSeq && (!over || leaving())) broken();
+      broken();
       return;
     }
     openSocket(resolved, seq);
@@ -626,6 +685,10 @@ export function createPresenceClient({
     if (done) return;
     pulseTimer = setTimeout(watch, 200);
     pump();
+    if (!ws && (!over || leaving()) && graceExceeded()) {
+      giveUp();
+      return;
+    }
     if (!ws || !answers || nowMs() - heardFrom <= DEAD) return;
     ws.close();
     broken();
@@ -642,9 +705,11 @@ export function createPresenceClient({
   function broken() {
     ws = null;
     joined = answers = false;
+    clearTimeout(graceTimer);
+    graceTimer = 0;
     if (done) return;
     if (over && !leaving()) return finish();
-    if (!brokenAt) {
+    if (brokenAt === null) {
       brokenAt = nowMs();
       tries = 0;
       if (!over) {
@@ -653,12 +718,14 @@ export function createPresenceClient({
       }
     }
     if (begun && !ticket) return over ? finish() : giveUp();
-    if (nowMs() - brokenAt > (greeted ? tryFor : FIRST)) return giveUp();
+    if (graceExceeded()) return giveUp();
     clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(connect, Math.min(1000, 80 * 2 ** tries++));
+    armGraceTimer();
   }
 
   function giveUp() {
+    if (done) return;
     if (owed || unsaid() || leaving()) alerts.say("last_words");
     if (!over) alerts.say("lost");
     finish();
@@ -675,7 +742,7 @@ export function createPresenceClient({
         ws.send(JSON.stringify({ type: "again", ticket, reached }));
         return;
       }
-      brokenAt = 0;
+      brokenAt = null;
       answers = false;
       const mine = ws;
       if (!(await (asked ??= listen())) || over || begun || ws !== mine || mine.readyState !== 1) return;
@@ -692,7 +759,7 @@ export function createPresenceClient({
     } else if (d.type === "got") {
       got(d.next);
     } else if (d.type === "again") {
-      brokenAt = 0;
+      brokenAt = null;
       joined = true;
       sent = 0;
       got(d.next);
@@ -742,6 +809,11 @@ export function createPresenceClient({
 
   // ---------- shutdown ----------
   function end(why) {
+    connectSeq++;
+    clearTimeout(reconnectTimer);
+    reconnectTimer = 0;
+    clearTimeout(graceTimer);
+    graceTimer = 0;
     if (why === "gone" && (owed || unsaid() || leaving())) alerts.say("last_words");
     ended = true;
     send({ type: "known" });
@@ -784,9 +856,10 @@ export function createPresenceClient({
     if (done) return;
     done = true;
     connectSeq++;
-    for (const id of [reconnectTimer, pulseTimer, lastTimer, reportTimer, readTimer, unheardTimer]) {
+    for (const id of [reconnectTimer, graceTimer, pulseTimer, lastTimer, reportTimer, readTimer, unheardTimer]) {
       clearTimeout(id);
     }
+    reconnectTimer = graceTimer = 0;
     for (const id of turnedTimers) clearTimeout(id);
     turnedTimers.clear();
     alerts.clearTimers();
@@ -825,12 +898,29 @@ export function createPresenceClient({
     stop() {
       if (over) return;
       over = true;
+      // Option A: invalidate any in-flight protocol fetch started before stop().
+      connectSeq++;
+      clearTimeout(reconnectTimer);
+      reconnectTimer = 0;
+      clearTimeout(graceTimer);
+      graceTimer = 0;
       unheardTimer = setTimeout(() => alerts.gone("unheard"), 4000);
       quiet();
       if (!begun) return finish();
       put({ type: "stop" });
       if (!ws && !ticket) return finish();
+      if (!ws) {
+        if (graceExceeded()) return giveUp();
+        lastTimer = setTimeout(() => {
+          if (done) return;
+          alerts.say("sending");
+          lastTimer = setTimeout(giveUp, graceRemaining());
+        }, 1500);
+        connect();
+        return;
+      }
       lastTimer = setTimeout(() => {
+        if (done) return;
         alerts.say("sending");
         lastTimer = setTimeout(giveUp, tryFor);
       }, 1500);
